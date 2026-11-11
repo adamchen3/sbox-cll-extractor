@@ -16,29 +16,29 @@ class Program
     static int Main(string[] args)
     {
         string? filePath = null;
-        if ( args.Length > 0)
+        if (args.Length > 0)
             filePath = args[0];
 
-        var readResult = ReadCllFile( out CllFile? cllFile, filePath );
+        var readResult = ReadCllFile(out CllFile? cllFile, ref filePath);
 
 
-        if (readResult != ReturnCodes.Success || cllFile is null )
+        if (readResult != ReturnCodes.Success || cllFile is null)
             return (int)readResult;
 
-        string? outputDir = null;
+        string outputDir = Path.Combine(filePath is null ? "" : Path.GetDirectoryName(filePath) ?? "", cllFile.PackageIdent, "Code");
 
-        if ( args.Length > 1)
+        if (args.Length > 1)
             outputDir = args[1];
 
         var outputResult = OutputCllFile(cllFile, outputDir);
         return (int)outputResult;
     }
 
-    private static ReturnCodes ReadCllFile(out CllFile? cllFile, string? filePath )
+    private static ReturnCodes ReadCllFile(out CllFile? cllFile, ref string? filePath)
     {
         cllFile = null;
 
-        if ( filePath is null)
+        if (filePath is null)
         {
             Console.Write("Enter a CLL file path:");
             filePath = Console.ReadLine();
@@ -71,12 +71,12 @@ class Program
 
         try
         {
-            if ( !CllFile.IsCllFile( in bytes ))
+            if (!CllFile.IsCllFile(in bytes))
             {
-                var inputStream = new MemoryStream( bytes );
+                var inputStream = new MemoryStream(bytes);
                 var gZipStream = new GZipStream(inputStream, CompressionMode.Decompress);
                 var outputStream = new MemoryStream();
-                gZipStream.CopyTo( outputStream );
+                gZipStream.CopyTo(outputStream);
                 bytes = outputStream.ToArray();
             }
             cllFile = CllFile.Parse(in bytes, Log);
@@ -91,48 +91,48 @@ class Program
 
     private const string OUTPUT_FOLDER_NAME = "output";
 
-    private static ReturnCodes OutputCllFile( CllFile cllFile, string? outputDir )
+    private static ReturnCodes OutputCllFile(CllFile cllFile, string? outputDir)
     {
-        if ( outputDir is null)
+        if (outputDir is null)
         {
             // Get executing assembly path
             var assemblyPath = Assembly.GetExecutingAssembly().Location;
             var assemblyDir = Path.GetDirectoryName(assemblyPath);
-            if ( assemblyDir is null )
+            if (assemblyDir is null)
             {
                 Log("Unable to get assembly directory.");
                 return ReturnCodes.FileNotFound;
             }
-            outputDir = Path.Combine( assemblyDir, OUTPUT_FOLDER_NAME);
+            outputDir = Path.Combine(assemblyDir, OUTPUT_FOLDER_NAME, cllFile.PackageIdent);
         }
-        outputDir = Path.Combine(outputDir, cllFile.PackageIdent);
+
         Directory.CreateDirectory(outputDir);
-        foreach( var textBlock in cllFile.TextBlocks)
+        foreach (var textBlock in cllFile.TextBlocks)
         {
             OutputTextBlock(textBlock, outputDir);
         }
         return (int)ReturnCodes.Success;
 
-        static void OutputTextBlock( TextBlock textBlock, string directory)
+        static void OutputTextBlock(TextBlock textBlock, string directory)
         {
-            foreach( var textFile in textBlock.TextFiles )
+            foreach (var textFile in textBlock.TextFiles)
             {
                 // Null localPath shouldn't happen. Don't do anything with it.
                 if (textFile.LocalPath is null)
                     continue;
 
-                var filePath = Path.Combine(directory, textFile.LocalPath );
+                var filePath = Path.Combine(directory, textFile.LocalPath);
                 var fileDir = Path.GetDirectoryName(filePath);
                 if (fileDir is null)
                     continue;
-                Directory.CreateDirectory( fileDir );
+                Directory.CreateDirectory(fileDir);
                 File.WriteAllText(filePath, textFile.Text);
             }
         }
     }
 
-    private static void Log( string message )
+    private static void Log(string message)
     {
-        Console.WriteLine( message );
+        Console.WriteLine(message);
     }
 }

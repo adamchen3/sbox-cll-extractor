@@ -1,5 +1,6 @@
-﻿using System.IO.Compression;
-using System.Reflection;
+﻿using System.Reflection;
+using System.Text;
+using System.Text.Json;
 
 namespace SboxCllExtractor;
 
@@ -25,7 +26,7 @@ class Program
         if (readResult != ReturnCodes.Success || cllFile is null)
             return (int)readResult;
 
-        string outputDir = Path.Combine(filePath is null ? "" : Path.GetDirectoryName(filePath) ?? "", cllFile.PackageIdent, "Code");
+        string outputDir = Path.Combine(filePath is null ? "" : Path.GetDirectoryName(filePath) ?? "", GetSafeDirectoryName(cllFile.CompilerName), "Code");
 
         if (args.Length > 1)
             outputDir = args[1];
@@ -63,27 +64,19 @@ class Program
         {
             bytes = File.ReadAllBytes(filePath);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log($"Unable to read file: {filePath}");
+            Log($"Unable to read file: {filePath}: {ex.Message}");
             return ReturnCodes.FileAccessDenied;
         }
 
         try
         {
-            if (!CllFile.IsCllFile(in bytes))
-            {
-                var inputStream = new MemoryStream(bytes);
-                var gZipStream = new GZipStream(inputStream, CompressionMode.Decompress);
-                var outputStream = new MemoryStream();
-                gZipStream.CopyTo(outputStream);
-                bytes = outputStream.ToArray();
-            }
             cllFile = CllFile.Parse(in bytes, Log);
         }
-        catch
+        catch (Exception ex) when (ex is FormatException or JsonException or InvalidDataException or IOException or DecoderFallbackException)
         {
-            Log($"Aborting due to invalid file format.");
+            Log($"Aborting due to invalid file format: {ex.Message}");
             return ReturnCodes.InvalidFileFormat;
         }
         return ReturnCodes.Success;
@@ -103,32 +96,83 @@ class Program
                 Log("Unable to get assembly directory.");
                 return ReturnCodes.FileNotFound;
             }
-            outputDir = Path.Combine(assemblyDir, OUTPUT_FOLDER_NAME, cllFile.PackageIdent);
+            outputDir = Path.Combine(assemblyDir, OUTPUT_FOLDER_NAME, GetSafeDirectoryName(cllFile.CompilerName));
         }
 
         Directory.CreateDirectory(outputDir);
-        foreach (var textBlock in cllFile.TextBlocks)
-        {
-            OutputTextBlock(textBlock, outputDir);
-        }
+        OutputTextFiles(cllFile.SyntaxTrees, cllFile, outputDir);
+        OutputTextFiles(cllFile.AdditionalFiles, cllFile, outputDir);
         return (int)ReturnCodes.Success;
 
-        static void OutputTextBlock(TextBlock textBlock, string directory)
+        static void OutputTextFiles(IEnumerable<TextFile> textFiles, CllFile archive, string directory)
         {
-            foreach (var textFile in textBlock.TextFiles)
+            foreach (var textFile in textFiles)
             {
-                // Null localPath shouldn't happen. Don't do anything with it.
-                if (textFile.LocalPath is null)
-                    continue;
+                var archivePath = textFile.LocalPath
+                    ?? throw new InvalidDataException("A CLL text file has no local path.");
+                var text = textFile.Text
+                    ?? throw new InvalidDataException($"CLL text file has no content: {archivePath}");
+                var localPath = archive.FileMap.TryGetValue(archivePath, out var mappedPath)
+                    ? mappedPath
+                    : archivePath;
 
-                var filePath = Path.Combine(directory, textFile.LocalPath);
+                var filePath = GetSafeOutputFilePath(directory, localPath);
                 var fileDir = Path.GetDirectoryName(filePath);
-                if (fileDir is null)
-                    continue;
-                Directory.CreateDirectory(fileDir);
-                File.WriteAllText(filePath, textFile.Text);
+                if (fileDir is not null)
+                    Directory.CreateDirectory(fileDir);
+                File.WriteAllText(filePath, text);
             }
         }
+    }
+
+    private static string GetSafeDirectoryName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)
+            || name is "." or ".."
+            || Path.IsPathRooted(name)
+            || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            throw new InvalidDataException($"Invalid compiler name in CLL archive: {name}");
+        }
+
+        return name;
+    }
+
+    private static string GetSafeOutputFilePath(string directory, string archivePath)
+    {
+        if (string.IsNullOrWhiteSpace(archivePath))
+            throw new InvalidDataException("A CLL text file has an empty path.");
+
+        var path = archivePath
+            .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+            .Replace('/', Path.DirectorySeparatorChar)
+            .Replace('\\', Path.DirectorySeparatorChar);
+
+        if (path.Split(Path.DirectorySeparatorChar)
+            .Any(segment => segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+        {
+            throw new InvalidDataException($"CLL text file path contains invalid characters: {archivePath}");
+        }
+
+        if (Path.IsPathRooted(path))
+        {
+            if (path[0] == Path.DirectorySeparatorChar)
+                path = path.TrimStart(Path.DirectorySeparatorChar);
+            else
+                path = Path.GetFileName(path);
+        }
+
+        var fullDirectory = Path.GetFullPath(directory);
+        var fullFilePath = Path.GetFullPath(Path.Combine(fullDirectory, path));
+        var directoryPrefix = Path.EndsInDirectorySeparator(fullDirectory)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        if (!fullFilePath.StartsWith(directoryPrefix, comparison))
+            throw new InvalidDataException($"CLL text file path escapes the output directory: {archivePath}");
+
+        return fullFilePath;
     }
 
     private static void Log(string message)

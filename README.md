@@ -13,4 +13,6 @@ S&box CLL Extractor is a simple utility for extracting the .cs and .razor files 
 1. Run SboxCllExtractor.exe
 2. When prompted, enter the path to a CLL file and press the enter key.
 3. An output directory should appear in the same directory as the .exe file you extracted.
-4. The extracted .cs and .razor files should appear in the folder for the org.ident of the CLL's package.
+4. The extracted .cs and .razor files should appear in the folder for the compiler name recorded in the CLL archive (usually the package's org.ident).
+
+The extractor reads the CLL code archive format used by s&box: a GZip-compressed `GMCA` archive containing the compiler settings, references, C# syntax trees, additional files (including Razor files), and source path mappings.

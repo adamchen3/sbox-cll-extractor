@@ -1,96 +1,124 @@
-﻿using System.Text.Json;
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json;
 
 namespace SboxCllExtractor;
 
 public class CllFile
 {
-    public CllFile() { }
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    public string PackageIdent { get; set; } = string.Empty;
-    public string CompilerSettings { get; set; } = string.Empty;
-    public string ProjectReferences { get; set; } = string.Empty;
-    public List<TextBlock> TextBlocks { get; set; } = new();
-    public List<TextFile> TextFiles { get; set; } = new();
+    public long Version { get; private set; }
+    public string CompilerName { get; private set; } = string.Empty;
+    public string CompilerSettings { get; private set; } = string.Empty;
+    public List<string> References { get; private set; } = new();
+    public List<TextFile> SyntaxTrees { get; private set; } = new();
+    public List<TextFile> AdditionalFiles { get; private set; } = new();
+    public Dictionary<string, string> FileMap { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
 
-    private const long MAGIC_OFFSET = 0x4;
-    // 0x47, 0x4D, 0x43, 0x41: "GMCA"
-    private const int MAGIC_VALUE = 1094929735;
-    private const long PACKAGE_NAME_OFFSET = 0x10;
-
-    public static bool IsCllFile( in byte[] bytes )
+    public static CllFile Parse(in byte[] bytes, Action<string>? log = null)
     {
-        using MemoryStream reader = new MemoryStream(bytes, false)
-            ?? throw new InvalidOperationException("Unable to create MemoryStream from input bytes.");
+        using var payload = DecompressIfGzip(bytes);
+        using var reader = new BinaryReader(payload, StrictUtf8, leaveOpen: true);
 
-        if ( reader.Length < MAGIC_OFFSET + sizeof(int) )
-            return false;
+        if (ReadRequiredString(reader, "archive magic") != "GMCA")
+            throw new FormatException("Invalid CLL archive magic.");
 
-        reader.Seek(MAGIC_OFFSET, SeekOrigin.Begin);
-        // Read the magic value
-        if (!reader.TryReadInt32(out int magic))
-            return false;
+        var version = reader.ReadInt64();
+        if (version is < 1005 or > 1007)
+            throw new FormatException($"Unsupported CLL archive version: {version}.");
 
-        return magic == MAGIC_VALUE;
+        var compilerName = ReadRequiredString(reader, "compiler name");
+        if (string.IsNullOrWhiteSpace(compilerName)
+            || compilerName is "." or ".."
+            || compilerName.Contains('/') || compilerName.Contains('\\')
+            || compilerName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            throw new FormatException("Invalid compiler name in CLL archive.");
+        }
+
+        var compilerSettings = ReadRequiredString(reader, "compiler settings");
+        ValidateJson(compilerSettings, "compiler settings");
+        var references = ReadJson<List<string>>(reader, "references");
+        var syntaxTrees = ReadTextFiles(reader, "C# syntax trees");
+        var additionalFiles = ReadTextFiles(reader, "additional files");
+        var fileMap = ReadJson<Dictionary<string, string>>(reader, "file map");
+
+        log?.Invoke($"Archive version: {version}");
+        log?.Invoke($"Compiler name: {compilerName}");
+        log?.Invoke($"Read {syntaxTrees.Count} C# syntax tree(s).");
+        log?.Invoke($"Read {additionalFiles.Count} additional file(s).");
+
+        return new CllFile
+        {
+            Version = version,
+            CompilerName = compilerName,
+            CompilerSettings = compilerSettings,
+            References = references,
+            SyntaxTrees = syntaxTrees,
+            AdditionalFiles = additionalFiles,
+            FileMap = new Dictionary<string, string>(fileMap, StringComparer.OrdinalIgnoreCase)
+        };
     }
 
-    public static CllFile Parse( in byte[] bytes, Action<string>? log = null )
+    private static MemoryStream DecompressIfGzip(byte[] bytes)
     {
-        using MemoryStream reader = new MemoryStream( bytes, false ) 
-            ?? throw new InvalidOperationException("Unable to create MemoryStream from input bytes.");
+        var input = new MemoryStream(bytes, writable: false);
+        if (bytes.Length < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b)
+            return input;
 
-        if ( !IsCllFile( bytes ) )
-            throw new FormatException("Invalid magic, will not attempt to parse CLL.");
-
-        log?.Invoke( $"Parsing CLL file" );
-
-        // 0x08 seems to always be 1005
-        // 0x0C is unknown
-
-        reader.Seek(PACKAGE_NAME_OFFSET, SeekOrigin.Begin);
-        if ( !reader.TryReadLengthPrependedAsciiString(out string packageIdent) )
-            throw new FormatException("Unable to read package name.");
-        log?.Invoke($"Package ident: {packageIdent}");
-
-        if ( !reader.TryReadLengthPrependedAsciiString( out string compilerSettings ) )
-            throw new FormatException("Unable to read compiler settings.");
-        log?.Invoke($"Compiler settings: {compilerSettings}");
-
-        if ( !reader.TryReadLengthPrependedAsciiString( out string projectReferences ) )
-            throw new FormatException("Unable to read project references.");
-        log?.Invoke($"Project references: {projectReferences}");
-
-        if ( !reader.TryReadLengthPrependedAsciiString( out string csTextString ) )
-            throw new FormatException("Unable to read C# text block.");
-        csTextString = WrapTextFileArray(csTextString);
-        log?.Invoke($"Read C# text block, length: {csTextString.Length}");
-        
-        var csTextBlock = JsonSerializer.Deserialize<TextBlock>( csTextString )
-            ?? throw new FormatException($"Unable to deserialize C# text block: {csTextString}");
-
-        log?.Invoke($"Read {csTextBlock.TextFiles.Count} C# text file(s).");
-
-        if ( !reader.TryReadLengthPrependedAsciiString( out string razorTextString ) )
-            throw new FormatException("Unable to read Razor text block.");
-        razorTextString = WrapTextFileArray( razorTextString );
-        log?.Invoke($"Read Razor text block, length: {razorTextString.Length}");
-
-        var razorTextBlock = JsonSerializer.Deserialize<TextBlock>( razorTextString )
-            ?? throw new FormatException($"Unable to deserialize Razor text block: {razorTextString}");
-
-        log?.Invoke($"Read {razorTextBlock.TextFiles.Count} Razor text file(s).");
-
-        var textBlocks = new List<TextBlock>() { csTextBlock, razorTextBlock };
-
-        // There's another text block at the end, but it's just mappings between file paths.
-
-        return new CllFile()
+        using (input)
+        using (var gzip = new GZipStream(input, CompressionMode.Decompress))
         {
-            PackageIdent = packageIdent,
-            CompilerSettings = compilerSettings,
-            ProjectReferences = projectReferences,
-            TextBlocks = textBlocks
-        };
+            var output = new MemoryStream();
+            gzip.CopyTo(output);
+            output.Position = 0;
+            return output;
+        }
+    }
 
-        static string WrapTextFileArray(string stringTextBlock) => $"{{ \"TextFiles\": {stringTextBlock}}}";
+    private static string ReadRequiredString(BinaryReader reader, string fieldName)
+    {
+        var value = ReadString(reader);
+        return value ?? throw new FormatException($"The CLL {fieldName} is null.");
+    }
+
+    private static string? ReadString(BinaryReader reader)
+    {
+        var length = reader.ReadInt32();
+        if (length == -1)
+            return null;
+        if (length < -1 || length > reader.BaseStream.Length - reader.BaseStream.Position)
+            throw new FormatException("Invalid length-prefixed string in CLL archive.");
+        if (length == 0)
+            return string.Empty;
+
+        var data = reader.ReadBytes(length);
+        if (data.Length != length)
+            throw new EndOfStreamException("Unexpected end of CLL string.");
+
+        return StrictUtf8.GetString(data);
+    }
+
+    private static T ReadJson<T>(BinaryReader reader, string fieldName)
+    {
+        var json = ReadRequiredString(reader, fieldName);
+        return JsonSerializer.Deserialize<T>(json)
+            ?? throw new FormatException($"The CLL {fieldName} JSON is null.");
+    }
+
+    private static List<TextFile> ReadTextFiles(BinaryReader reader, string fieldName)
+    {
+        var files = ReadJson<List<TextFile>>(reader, fieldName);
+        if (files.Any(file => file.Text is null || file.LocalPath is null))
+            throw new FormatException($"A CLL {fieldName} entry has a null text or path.");
+        return files;
+    }
+
+    private static void ValidateJson(string json, string fieldName)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+            throw new FormatException($"The CLL {fieldName} must be a JSON object.");
     }
 }

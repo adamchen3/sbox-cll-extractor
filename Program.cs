@@ -100,12 +100,19 @@ class Program
         }
 
         Directory.CreateDirectory(outputDir);
-        OutputTextFiles(cllFile.SyntaxTrees, cllFile, outputDir);
-        OutputTextFiles(cllFile.AdditionalFiles, cllFile, outputDir);
+        var writtenPaths = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        OutputTextFiles(cllFile.SyntaxTrees, cllFile, outputDir, writtenPaths);
+        OutputTextFiles(cllFile.AdditionalFiles, cllFile, outputDir, writtenPaths);
         return (int)ReturnCodes.Success;
 
-        static void OutputTextFiles(IEnumerable<TextFile> textFiles, CllFile archive, string directory)
+        static void OutputTextFiles(
+            IEnumerable<TextFile> textFiles,
+            CllFile archive,
+            string directory,
+            HashSet<string> writtenPaths)
         {
+            var collisionIndex = 0;
             foreach (var textFile in textFiles)
             {
                 var archivePath = textFile.LocalPath
@@ -117,6 +124,26 @@ class Program
                     : archivePath;
 
                 var filePath = GetSafeOutputFilePath(directory, localPath);
+                if (!writtenPaths.Add(filePath))
+                {
+                    Log($"Output path collision for '{archivePath}' at '{localPath}'; preserving it under its archive path.");
+                    filePath = GetSafeOutputFilePath(directory, archivePath);
+
+                    if (!writtenPaths.Add(filePath))
+                    {
+                        do
+                        {
+                            collisionIndex++;
+                            var collisionPath = Path.Combine(
+                                ".cll-extractor-collisions",
+                                collisionIndex.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                archivePath.Replace('\\', '/').TrimStart('/'));
+                            filePath = GetSafeOutputFilePath(directory, collisionPath);
+                        }
+                        while (!writtenPaths.Add(filePath));
+                    }
+                }
+
                 var fileDir = Path.GetDirectoryName(filePath);
                 if (fileDir is not null)
                     Directory.CreateDirectory(fileDir);
